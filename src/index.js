@@ -30,7 +30,7 @@ class DbConnector {
     var mongooseIdx = configs.findIndex((x) => {return x.mongoose})
     if (mongooseIdx >= 0){
       let mongooseConfig = configs.splice(mongooseIdx, 1)[0] // get mongoose config and remove it from array
-      this._connectMongoose(mongooseConfig)
+      this._connPromises.push(this._connectMongoose(mongooseConfig))
     }
 
     // find & connect to mongo DBs
@@ -38,7 +38,7 @@ class DbConnector {
     if (mongoConfigs.length > 0){
       const mongodb = require('mongodb');
       for (let cfg of mongoConfigs){
-        this._connectMongo(mongodb, cfg)
+        this._connPromises.push(this._connectMongo(mongodb, cfg))
       }
     }
 
@@ -47,7 +47,7 @@ class DbConnector {
     if (mysqlConfigs.length > 0){
       let mysql = require('promise-mysql')
       for (let cfg of mysqlConfigs){
-        this._connectMysql(cfg, mysql)
+        this._connPromises.push(this._connectMysql(cfg, mysql))
       }
     }
 
@@ -57,11 +57,16 @@ class DbConnector {
       let redis = require('redis')
 
       for (let cfg of redisConfigs){
-        this._connectRedis(cfg, redis)
+        this._connPromises.push(this._connectRedis(cfg, redis))
       }
     }
 
-    return Promise.all(this._connPromises)
+    // wait for every connection to settle, so that close() can release the ones that did open
+    return Promise.allSettled(this._connPromises).then((results) => {
+      const failure = results.find(r => r.status === 'rejected')
+      if (failure)
+        throw failure.reason
+    })
   }
 
   // close all connections
@@ -76,17 +81,15 @@ class DbConnector {
   }
 
   // connect using Mongoose
-  _connectMongoose(config){
+  async _connectMongoose(config){
     if (this._options.mongoose == null)
       throw new VError('Mongoose object must be provided')
 
-    this._connPromises.push(new Promise(async (resolve, reject) => {
+    const uri = await ConnectionURI.parse(config)
 
-      const uri = await ConnectionURI.parse(config)
-      this._options.mongoose.Promise = global.Promise // tells mongoose to use native Promise
-      
-      this._options.mongoose.connect(uri.toString(), typeof config.mongoose === 'object' ? config.mongoose : null)
-      var mongoosedb = this._options.mongoose.connection
+    await new Promise((resolve, reject) => {
+      const mongoose = this._options.mongoose
+      mongoose.Promise = global.Promise // tells mongoose to use native Promise
       this._mongooseDbName = config.name
 
       // custom timeout when mongoose doesn't raise an error at all
@@ -94,113 +97,139 @@ class DbConnector {
         reject(new VError(`Mongoose/${this._mongooseDbName} connection error`))
       }, 60 * 1000) // 1 minute
 
-      mongoosedb.on('error', (err) => {
+      const fail = (err) => {
         clearTimeout(tm)
-        reject(new VError(err, `Mongoose/${self._mongooseDbName} connection error`))
-      })
+        reject(new VError(err, `Mongoose/${this._mongooseDbName} connection error`))
+      }
+
+      const connecting = mongoose.connect(uri.toString(), typeof config.mongoose === 'object' ? config.mongoose : null)
+      // mongoose >= 6 returns a promise that rejects on initial connection failure: left unhandled, it crashes the process
+      if (typeof connecting?.catch === 'function')
+        connecting.catch(fail)
+
+      var mongoosedb = mongoose.connection
+      mongoosedb.on('error', fail)
 
       mongoosedb.once('open', () => {
         clearTimeout(tm)
-        self._logger.info(`Mongoose/${self._mongooseDbName} connection OK`)
+        this._logger.info(`Mongoose/${this._mongooseDbName} connection OK`)
         resolve()
       })
-    }))
+    })
   }
 
   // connecto to Mongo using native driver
-  _connectMongo(mongodb, config){
-    this._connPromises.push(new Promise(async (resolve, reject) => {
-      const uri = await ConnectionURI.parse(config)
-      
-      if (!uri.authdb && !config.name)
-        return reject('No DB name in connection string or config')
-      
-      const clientName = (config.name || uri.authdb).toString() // name of the mongo client for the connection
-      const mongoclient = new mongodb.MongoClient(uri.toString())
-      mongoclient.connect()
-        .then((client) => {
-          // names of database to reference
-          let dbNames
-          if (!config.name)
-            dbNames = [uri.authdb] // when no name is provided, use auth db
-          else if (typeof config.name === 'string')
-            dbNames = [config.name]
-          else if (Array.isArray(config.name))
-            dbNames = config.name
-          else
-            return reject(new VError('Name must be a string or an aray of string'))
+  async _connectMongo(mongodb, config){
+    const uri = await ConnectionURI.parse(config)
 
-          if (this[clientName])
-            return reject(new VError('Cannot reference multiple clients with name %s', clientName))
+    if (!uri.authdb && !config.name)
+      throw new VError('No DB name in connection string or config')
 
-          // keep ref of reference connected client
-          this._mongoClients.push({
-            name: clientName, // for log/display purpose only
-            client: client
-          })
+    // names of database to reference
+    let dbNames
+    if (!config.name)
+      dbNames = [uri.authdb] // when no name is provided, use auth db
+    else if (typeof config.name === 'string')
+      dbNames = [config.name]
+    else if (Array.isArray(config.name))
+      dbNames = config.name
+    else
+      throw new VError('Name must be a string or an aray of string')
 
-          // reference all dbs.
-          // They all use the same client/socket connection.
-          for (let name of dbNames){
-            let alias
-            [name, alias] = name.split(this._options.separator)
-            alias = alias || name
+    const clientName = (config.name || uri.authdb).toString() // name of the mongo client for the connection
+    const mongoclient = new mongodb.MongoClient(uri.toString())
 
-            if (this[alias])
-              return reject(VError('Cannot have multiple connections to alias %s', alias))
+    let client
+    try{
+      client = await mongoclient.connect()
+    }
+    catch(err){
+      await mongoclient.close().catch(() => {})
+      throw new VError(err, `Mongo/${clientName} connection error`)
+    }
 
-            this[alias] = client.db(name)
-            this._mongoDbNames.push(alias)
-          }
+    if (this[clientName]){
+      await client.close().catch(() => {})
+      throw new VError('Cannot reference multiple clients with name %s', clientName)
+    }
 
-          this._logger.info(`Mongo/${clientName} connection ok`)
-          resolve()
-        }, (err) => {
-          return reject(new VError(err, `Mongo/${clientName} connection error`))
-        })
-    }))
+    // keep ref of reference connected client
+    this._mongoClients.push({
+      name: clientName, // for log/display purpose only
+      client: client
+    })
+
+    // reference all dbs.
+    // They all use the same client/socket connection.
+    for (let name of dbNames){
+      let alias
+      [name, alias] = name.split(this._options.separator)
+      alias = alias || name
+
+      if (this[alias])
+        throw new VError('Cannot have multiple connections to alias %s', alias)
+
+      this[alias] = client.db(name)
+      this._mongoDbNames.push(alias)
+    }
+
+    this._logger.info(`Mongo/${clientName} connection ok`)
   }
 
   async _connectMysql(config, mysql){
-    this._connPromises.push(new Promise(async (resolve, reject) => {
-      const uri = await ConnectionURI.parse(config)
-      const mySqlPool = mysql.createPool(uri.toString())
-      if (!mySqlPool)
-        return reject(new VError(`Invalid MySql/${config.name} connection string`))
+    const uri = await ConnectionURI.parse(config)
+    const mySqlPool = mysql.createPool(uri.toString())
+    if (!mySqlPool)
+      throw new VError(`Invalid MySql/${config.name} connection string`)
 
-      mySqlPool.getConnection((err, cnx) => {
-        if (err)
-          return reject(new VError(err, `Mysql/${config.name} connection error`))
+    try{
+      const cnx = await mySqlPool.getConnection()
+      mySqlPool.releaseConnection(cnx)
+    }
+    catch(err){
+      await mySqlPool.end().catch(() => {})
+      throw new VError(err, `Mysql/${config.name} connection error`)
+    }
 
-        this[config.name] = mySqlPool
-        this._mysqlDbNames.push(config.name)
-        this._logger.info(`Mysql/${config.name} connection OK`)
-        resolve()
-      })
-    }))
+    this[config.name] = mySqlPool
+    this._mysqlDbNames.push(config.name)
+    this._logger.info(`Mysql/${config.name} connection OK`)
   }
 
-  // connect to Redis
-  _connectRedis(config, redis){
-    this._connPromises.push(new Promise(async (resolve, reject) => {
-      const uri = await ConnectionURI.parse(config)
-      let connected = false
-      const client = redis.createClient({url: uri.toString()})
-     
-      // client will emit error when encountering an error connecting to the Redis server
-      // OR when any other in node_redis occurs, that's why reject method is called only if client not connected yet
-      client.on("error", err => {
-        this._logger.error(new VError(err, `Redis/${config.name}: an error occured`))
-        if (!connected)
-          reject(new VError(err, `Redis/${config.name} connection error`))
-      })
+  // connect to Redis (driver v4+)
+  async _connectRedis(config, redis){
+    const uri = await ConnectionURI.parse(config)
 
-      this[config.name] = client
-      this._redisDbNames.push(config.name)
-      this._logger.info(`Redis/${config.name} connection OK`)
-      connected = true
-      resolve()
-    }))
+    let connected = false
+    const client = redis.createClient({
+      url: uri.toString(),
+      socket: {
+        connectTimeout: 5000,
+        // fail fast on the initial connection, reconnect with backoff once connected
+        reconnectStrategy: (retries, cause) => connected
+          ? Math.min(retries * 100, 3000)
+          : (cause instanceof Error ? cause : new Error('Initial connection failed'))
+      }
+    })
+
+    // must be registered before connect(): an unhandled 'error' event crashes the process
+    client.on('error', err => {
+      this._logger.error(`Redis/${config.name}: ${err.message}`)
+    })
+
+    try{
+      await client.connect()
+    }
+    catch(err){
+      if (client.isOpen)
+        await Promise.resolve(client.destroy ? client.destroy() : client.disconnect()).catch(() => {})
+      throw new VError(err, `Redis/${config.name} connection error`)
+    }
+    connected = true
+
+    this[config.name] = client
+    this._redisDbNames.push(config.name)
+    this._logger.info(`Redis/${config.name} connection OK`)
   }
 
   // close mongoose connection
@@ -208,15 +237,16 @@ class DbConnector {
     if (this._mongooseDbName == null)
       return Promise.resolve()
 
-    return new Promise((resolve, reject) =>{
-      this._options.mongoose.disconnect((err) => {
-        if (err != null)
-          this._logger.info(`Mongoose/${this._mongooseDbName} connection close error`)
-        else
-          this._logger.info(`Mongoose/${this._mongooseDbName} connection closed`)
-        resolve()
-      })
-    })
+    const name = this._mongooseDbName
+    this._mongooseDbName = null
+
+    // mongoose >= 7 no longer accepts a callback: rely on the returned promise (available since mongoose 5)
+    return Promise.resolve()
+      .then(() => this._options.mongoose.disconnect())
+      .then(
+        () => this._logger.info(`Mongoose/${name} connection closed`),
+        () => this._logger.info(`Mongoose/${name} connection close error`)
+      )
   }
 
   //  close all native mongos connections
@@ -231,11 +261,10 @@ class DbConnector {
 
     this._mongoClients?.forEach((client) => {
       this._closePromises.push(client.client.close().then(() => {
-        self._logger.info(`Mongo/${client.name} connection closed`)
+        this._logger.info(`Mongo/${client.name} connection closed`)
       })
       .catch(() => {
-        self._logger.info.log(`Mongo/${client.name} connection close error`)
-        return Promise.resolve() // resolve anyway
+        this._logger.info(`Mongo/${client.name} connection close error`)
       }))
     })
 
@@ -247,11 +276,10 @@ class DbConnector {
   _closeMysql(){
     this._mysqlDbNames?.forEach((dbName) => {
       this._closePromises.push(this[dbName].end().then(() => {
-        self._logger.info(`Mysql/${dbName} connection closed`)
+        this._logger.info(`Mysql/${dbName} connection closed`)
       })
       .catch(()=>{
-        self._logger.info(`Mysql/${dbName} connection close error`)
-        return Promise.resolve() // resolve anyway
+        this._logger.info(`Mysql/${dbName} connection close error`)
       }))
     })
   }
@@ -259,15 +287,23 @@ class DbConnector {
   //  close all redis connections
   _closeRedis(){
     this._redisDbNames?.forEach((dbName)=>{
-      if (this[dbName] == null)
+      const client = this[dbName]
+      if (client == null)
         return
-      this._closePromises.push(new Promise(async (resolve, reject) => {
-        await this[dbName].quit()
-        self._logger.info(`Redis/${dbName} connection closed`)
-        resolve() // resolve anyway, but end event may not be logged
+      this._closePromises.push(this._closeRedisClient(client).then(() => {
+        this._logger.info(`Redis/${dbName} connection closed`)
+      }).catch(() => {
+        this._logger.info(`Redis/${dbName} connection close error`)
       }))
     })
   }
+
+  // close() exists from redis v5, quit() is the v4 equivalent
+  async _closeRedisClient(client){
+    if (typeof client.close === 'function')
+      return client.close()
+    return client.quit()
+  }
 }
 
-const self = module.exports = exports = new DbConnector()
+module.exports = exports = new DbConnector()

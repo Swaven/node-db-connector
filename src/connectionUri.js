@@ -56,6 +56,10 @@ class ConnectionURI{
       : ''
 
     const qs = this.options ? '?' + this.options : ''
+    if (this.protocol === 'redis'){
+      const db = this.authdb ? `/${this.authdb}` : ''
+      return `${this.protocol}://${creds}${this.host}${db}${qs}`
+    }
     const v = `${this.protocol}://${creds}${this.host}/${this.authdb}${qs}`
     return v
   }

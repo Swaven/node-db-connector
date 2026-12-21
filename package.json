@@ -1,10 +1,11 @@
 {
   "name": "node-db-connector",
-  "version": "7.0.2",
+  "version": "8.0.0",
   "description": "Unified db management",
   "main": "src/index.js",
   "scripts": {
-    "test": "mocha tests"
+    "test": "node --test --test-timeout=2000 tests/unit/*.test.js",
+    "test:integration": "node --test --test-timeout=30000 tests/integration/*.test.js"
   },
   "repository": {
     "type": "git",
@@ -24,25 +25,20 @@
   },
   "homepage": "https://github.com/Swaven/node-db-connector#readme",
   "engines": {
-    "node": ">=20"
+    "node": ">=20.19.0"
   },
   "dependencies": {
     "@aws-sdk/client-secrets-manager": "3.1031.0",
-    "@mongodb-js/saslprep": "1.4.6",
-    "mongodb": "6.21.0",
+    "@mongodb-js/saslprep": "1.6.5",
+    "mongodb": "7.10.0",
     "promise-mysql": "3.3.2",
     "verror": "1.10.1"
   },
   "devDependencies": {
-    "chai": "^4.5.0",
-    "chai-as-promised": "^7.1.2",
-    "mocha": "^12.0.3",
-    "redis": "^6.1.0"
-  },
-  "overrides": {
-    "mocha": {
-      "glob": "^14.0.6",
-      "minimatch": "^11.0.9"
-    }
+    "@testcontainers/mongodb": "^12.2.3",
+    "@testcontainers/mysql": "^12.2.3",
+    "@testcontainers/redis": "^12.2.3",
+    "redis": "^6.1.0",
+    "testcontainers": "^12.2.3"
   }
 }

@@ -12,9 +12,10 @@ function init(){
 
 module.exports = exports = {
   getSecret: async function(secretId){
+    let data
     try{
       init()
-      const data = await client.send(new GetSecretValueCommand({SecretId: secretId} ))
+      data = await client.send(new GetSecretValueCommand({SecretId: secretId} ))
       return JSON.parse(data.SecretString)
     }
     catch(ex){
